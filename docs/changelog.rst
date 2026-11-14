@@ -236,6 +236,8 @@ For plugin developers
 - Import prompt choice callbacks can now read the candidate on screen from
   ``task.selected_match``, including one picked by number from the candidate
   list. It is ``None`` while the candidate list itself is shown.
+- New ``beets.ui.track`` function wraps a sequence of items or albums to show a
+  progress bar while a command iterates over it. See :ref:`progress-bars`.
 
 Other changes
 ~~~~~~~~~~~~~
