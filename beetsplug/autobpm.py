@@ -11,7 +11,7 @@ import scipy.stats
 
 from beets import ui, util
 from beets.plugins import BeetsPlugin
-from beets.ui import Subcommand, should_write
+from beets.ui import Subcommand, should_write, track
 from beets.util.deprecation import deprecate_for_user
 
 if TYPE_CHECKING:
