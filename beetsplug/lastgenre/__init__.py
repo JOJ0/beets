@@ -134,6 +134,7 @@ class LastGenrePlugin(plugins.BeetsPlugin):
                 "pretend": False,
                 "ignorelist": {},
                 "aliases": True,
+                "offline": False,
             }
         )
         config["lastfm"].add({"api_key": plugins.LASTFM_KEY})
@@ -712,6 +713,15 @@ class LastGenrePlugin(plugins.BeetsPlugin):
         new_genres = []
         existing_genres = self._get_existing_genres(obj)
 
+        if self.config["offline"]:
+            if not existing_genres:
+                return [], "offline, no genres"
+            if resolved := self._try_resolve_existing_genres(
+                obj, existing_genres
+            ):
+                return resolved
+            return existing_genres, "offline, cleanup failed"
+
         if existing_genres and not self.config["force"]:
             if resolved := self._try_resolve_existing_genres(
                 obj, existing_genres
@@ -856,12 +866,23 @@ class LastGenrePlugin(plugins.BeetsPlugin):
             dest="album",
             help="match albums instead of items (default)",
         )
+        lastgenre_cmd.parser.add_option(
+            "-o",
+            "--offline",
+            dest="offline",
+            action="store_true",
+            help="cleanup existing genres only, no network lookups",
+        )
         lastgenre_cmd.parser.set_defaults(album=True)
 
         def lastgenre_func(
             lib: library.Library, opts: LastGenreCLIOpts, args: list[str]
         ) -> None:
             self.config.set_args(vars(opts))
+
+            if self.config["offline"]:
+                self.config["force"] = False
+                self.config["cleanup_existing"] = True
 
             method = lib.albums if opts.album else lib.items
             for obj in ui.track(method(args), "Fetching genres..."):
