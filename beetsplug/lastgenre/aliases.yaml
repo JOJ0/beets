@@ -53,6 +53,10 @@ footwork:
     - (chicago )?footwork( music)?
 juke:
     - (chicago )?juke( music| house)?
+balearic beat:
+    - balearic house
+    - balearic
+    - ibiza house
 
 # Compound genres
 alternative rock:
