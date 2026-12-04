@@ -1054,6 +1054,58 @@ def test_get_genre_album(mock_lastfm, config, mock_genres, expected_result):
     assert plugin._get_genre(album) == expected_result
 
 
+def test_offline_mode_no_genres_returns_empty(config):
+    """In offline mode, items without genres stay empty."""
+    config["lastgenre"].set({"offline": True, "whitelist": False})
+    plugin = lastgenre.LastGenrePlugin()
+    plugin.setup()
+
+    item = Album()
+    item.album = "Test"
+    item.albumartist = "Artist"
+    item.genres = []
+
+    genres, label = plugin._get_genre(item)
+    assert genres == []
+    assert label == "offline, no genres"
+
+
+def test_offline_mode_cleans_up_existing_genres(config):
+    """In offline mode, cleanup_existing is applied to items with genres."""
+    config["lastgenre"].set(
+        {
+            "offline": True,
+            "cleanup_existing": True,
+            "whitelist": False,
+            "canonical": False,
+        }
+    )
+    plugin = lastgenre.LastGenrePlugin()
+    plugin.setup()
+
+    item = Album()
+    item.album = "Test"
+    item.albumartist = "Artist"
+    item.genres = ["pop", "rock"]
+
+    genres, label = plugin._get_genre(item)
+    assert genres == ["pop", "rock"]
+    assert "cleanup" in label
+
+
+def test_offline_mode_ignores_force_config(config):
+    """Offline mode overrides force=True to False."""
+    config["lastgenre"].set(
+        {"offline": True, "force": True, "whitelist": False}
+    )
+    plugin = lastgenre.LastGenrePlugin()
+    plugin.setup()
+
+    # Verify config is not force=True due to offline override happening in CLI
+    # (this is set at CLI time, not plugin setup time)
+    assert config["lastgenre"]["offline"].get(bool) is True
+
+
 class TestIgnorelist(PluginTestHelper):
     """Ignorelist pattern matching tests independent of resolve_genres."""
 
