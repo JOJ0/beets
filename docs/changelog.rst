@@ -16,6 +16,8 @@ Unreleased
 Bug fixes
 ~~~~~~~~~
 
+- :doc:`plugins/lastgenre`: Log the Last.fm Pro subscription error as a warning
+  only once, while keeping other Last.fm errors at debug level.
 - :doc:`plugins/bareasc`: Fix a crash when a bare-ASCII (``#``) query reaches a
   row with a ``NULL`` value in one of the searched columns. The ``unidecode``
   SQLite function now passes ``NULL`` through instead of raising, which

@@ -338,6 +338,41 @@ class LastGenrePluginTest(IOMixin, PluginTestCase):
         res = plugin.client.fetch_genres(MockPylastObj())
         assert res == ["pop"]
 
+    def test_pro_required_error_warned_once(self):
+        logger = Mock()
+        client = lastgenre.client.LastFmClient(logger, 0, {}, [])
+        pylast_error = lastgenre.client.pylast.WSError(
+            None,
+            12,
+            "Pro Required - The owner of this API key must have an active "
+            "Pro subscription to call this method",
+        )
+        obj = Mock()
+        obj.get_top_tags.side_effect = pylast_error
+
+        assert client.fetch_genres(obj) == []
+        assert client.fetch_genres(obj) == []
+
+        logger.warning.assert_called_once_with(
+            "Last.fm Pro subscription required; further errors will be "
+            "suppressed."
+        )
+        logger.debug.assert_not_called()
+
+    def test_other_lastfm_errors_remain_debug_only(self):
+        logger = Mock()
+        client = lastgenre.client.LastFmClient(logger, 0, {}, [])
+        pylast_error = lastgenre.client.pylast.WSError(
+            None, 12, "A different Last.fm error"
+        )
+        obj = Mock()
+        obj.get_top_tags.side_effect = pylast_error
+
+        assert client.fetch_genres(obj) == []
+
+        logger.debug.assert_called_once_with("last.fm error: {}", pylast_error)
+        logger.warning.assert_not_called()
+
     def test_sort_by_depth(self):
         self._setup_config(canonical=True)
         # Normal case.

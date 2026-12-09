@@ -61,6 +61,7 @@ class LastFmClient:
         self.ignore_patterns: IgnorePatternsByArtist = ignore_patterns
         self.alias_patterns: list[AliasPatternWithReplacement] = alias_patterns
         self.genre_cache: GenreCache = {}
+        self._pro_required_warning_logged = False
         self.network = pylast.LastFMNetwork(
             api_key=api_key or plugins.LASTFM_KEY
         )
@@ -72,7 +73,17 @@ class LastFmClient:
         try:
             res = obj.get_top_tags()
         except PYLAST_EXCEPTIONS as exc:
-            self.log.debug("last.fm error: {}", exc)
+            if isinstance(exc, pylast.WSError) and exc.details.startswith(
+                "Pro Required -"
+            ):
+                if not self._pro_required_warning_logged:
+                    self.log.warning(
+                        "Last.fm Pro subscription required; further errors "
+                        "will be suppressed."
+                    )
+                    self._pro_required_warning_logged = True
+            else:
+                self.log.debug("last.fm error: {}", exc)
             return []
         except Exception as exc:
             # Isolate bugs in pylast.
