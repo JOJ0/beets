@@ -66,9 +66,9 @@ The relevant subtree path in the default tree looks like this:
                 - viking metal
 
 Considering that, it's not very useful to use the default whitelist (which
-contains about any genre contained in the tree) with canonicalization because
-nothing would ever be matched to a more generic node since all the specific
-subgenres are in the whitelist to begin with.
+contains every genre in the tree) with canonicalization because nothing would
+ever be matched to a more generic node since all the specific subgenres are in
+the whitelist to begin with.
 
 If you use canonicalization *without* a whitelist, the plugin will simply map
 every genre to its top-most root category in the tree (e.g., ``Viking Metal`` →
@@ -133,13 +133,14 @@ to true, lastgenre would use ``americana`` instead.
 Handling pre-populated tags
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The ``force``, ``keep_existing`` and ``whitelist`` options control how
-pre-existing genres are handled.
+The ``force``, ``keep_existing``, ``cleanup_existing`` and ``whitelist`` options
+control how pre-existing genres are handled.
 
-As you would assume, setting ``force: no`` **won't touch pre-existing genre
-tags** and will only **fetch new genres for empty tags**. When ``force`` is
-``yes`` the setting of the ``whitelist`` option (as documented in Usage_)
-applies to any existing or newly fetched genres.
+By default, setting ``force: no`` **won't touch pre-existing genre tags** and
+will only **fetch new genres for empty tags**. Enable ``cleanup_existing`` to
+clean up existing tags without fetching genres. When ``force`` is ``yes`` the
+setting of the ``whitelist`` option (as documented in Usage_) applies to any
+existing or newly fetched genres.
 
 The following configurations are possible:
 
@@ -154,7 +155,10 @@ Add new last.fm genres when **empty**. Any present tags stay **untouched**.
 
 **Setup 2**
 
-**Overwrite all**. Only fresh last.fm genres remain.
+**Overwrite all**. When Last.fm yields usable genres, only fresh genres remain.
+If no usable genre is resolved, the default ``failsafe: yes`` preserves
+pre-existing genres instead. Set ``failsafe: no`` to use ``fallback`` (or an
+empty result if no fallback is configured).
 
 .. code-block:: yaml
 
@@ -176,7 +180,20 @@ genres remain, set ``whitelist: no``).
 .. attention::
 
     If ``force`` is disabled the ``keep_existing`` option is simply ignored
-    (since ``force: no`` means ``not touching`` existing tags anyway).
+    (existing tags are kept, or cleaned up if ``cleanup_existing`` is enabled).
+
+Offline Mode
+~~~~~~~~~~~~
+
+Set ``offline: yes`` to clean up existing genres without contacting Last.fm,
+including during import. The plugin applies aliases, the whitelist, ignorelist,
+canonicalization, and the ``count`` and ``title_case`` settings as configured.
+Offline mode takes precedence over ``force`` and ``keep_existing``. If cleanup
+produces no usable genres, ``failsafe`` and ``fallback`` apply as usual,
+including when there are no existing genres.
+
+To use offline mode for one manual command instead, run ``beet lastgenre
+--offline [QUERY]`` (or use ``-o``).
 
 Original Genre Fallback
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -199,8 +216,9 @@ your ``whitelist``, ``canonical`` and ``aliases`` settings:
   also enabled, the plugin tries to canonicalize the existing tags, looking for
   a whitelisted parent genre. This is the only path in this stage where
   ``count`` is honored.
-- If none of the above produces a genre, the configured ``fallback`` is used
-  instead.
+- If none of the above produces a genre and ``failsafe`` is enabled, the
+  original genres are kept unfiltered when available. Otherwise, ``fallback`` is
+  used if configured; without it, the result remains empty.
 
 Genre Ignorelist
 ----------------
@@ -272,6 +290,24 @@ mapping in your configuration. The keys are the canonical genre names (which
 support ``\1`` / ``\g<N>`` back-references to regex capture groups) and the
 values are lists of regex patterns.
 
+To keep the built-in aliases and add your own, use ``extra_aliases`` instead. It
+takes the same format. Its entries are checked *before* the built-in ones and
+the first match wins, so they can also override a built-in alias. To stop a
+built-in alias from changing a genre, map that genre to itself:
+
+.. code-block:: yaml
+
+    lastgenre:
+        extra_aliases:
+            hip hop:
+                - hip[ -]*hop music
+            electronic music:
+                - electronic music
+
+``extra_aliases`` only applies together with the built-in aliases (``aliases:
+yes``). It is ignored, with a warning, when ``aliases`` is ``no`` or an inline
+mapping.
+
 .. note::
 
     The same formatting and quoting rules regarding YAML special characters and
@@ -314,16 +350,19 @@ file. Default configuration:
         canonical: no
         cleanup_existing: no
         count: 1
+        failsafe: yes
         fallback: null
         force: no
         keep_existing: no
         min_weight: 10
+        offline: no
         prefer_specific: no
         source: album
         whitelist: yes
         title_case: yes
         ignorelist: no
         aliases: yes
+        extra_aliases: {}
 
 The available options are:
 
@@ -331,15 +370,22 @@ The available options are:
 - **canonical**: Use a canonicalization tree. Setting this to ``yes`` will use a
   built-in tree. You can also set it to a path, like the ``whitelist`` config
   value, to use your own tree. Default: ``no`` (disabled).
-- **cleanup_existing**: This option only takes effect with ``force: no``,
-  Setting this to ``yes`` will result in cleanup of existing genres. That
-  includes canonicalization and whitelisting, if enabled. If no matching genre
-  can be determined, the ``fallback`` is used instead. Default: ``no``
-  (disabled).
+- **cleanup_existing**: With ``force: no``, clean up existing genres without
+  looking them up on Last.fm. This includes canonicalization, whitelisting and
+  ignorelist filtering, if enabled. If no genre remains, ``failsafe`` preserves
+  the original genres by default. With ``failsafe: no``, use ``fallback`` if
+  configured; otherwise clear the genres. In offline mode this option is
+  implicit. Default: ``no`` (disabled).
 - **count**: Number of genres to fetch. Default: 1
-- **fallback**: A string to use as a fallback genre when no genre is found
-  ``or`` the original genre is not desired to be kept (``keep_existing: no``).
-  You can use the empty string ``''`` to reset the genre. Default: None.
+- **failsafe**: When no usable genre at all is found by lookup or cleanup, keep
+  existing genres unfiltered. Last.fm API errors—for example, API-key permission
+  errors or lookups requiring a subscription the account does not have—count as
+  empty lookup results. If failsafe is disabled or there are no existing genres,
+  use ``fallback`` if configured; otherwise, the result remains empty. Default:
+  ``yes``.
+- **fallback**: A string to use when no usable genre is found and ``failsafe``
+  does not preserve an existing genre. You can use the empty string ``''`` to
+  reset the genre. Default: None.
 - **force**: By default, lastgenre will fetch new genres for empty tags only,
   enable this option to always try to fetch new last.fm genres. Enable the
   ``keep_existing`` option to combine existing and new genres. (see `Handling
@@ -351,6 +397,8 @@ The available options are:
   option. (see `Handling pre-populated tags`_) Default: ``no``.
 - **min_weight**: Minimum popularity factor below which genres are discarded.
   Default: 10.
+- **offline**: Clean up existing genres without Last.fm lookups. See `Offline
+  Mode`_. Default: ``no``.
 - **prefer_specific**: Sort genres by the most to least specific, rather than
   most to least popular. Note that this option requires a ``canonical`` tree,
   and if not configured it will automatically enable and use the built-in tree.
@@ -369,6 +417,10 @@ The available options are:
   inline mapping of canonical genre names to lists of regex patterns to replace
   the built-in table with your own. See `Genre Normalization (Aliases)`_ for
   details.
+- **extra_aliases**: An inline mapping in the same format as ``aliases`` that
+  extends the built-in alias table. Its entries are checked before the built-in
+  ones and can override them. Only used when ``aliases`` is ``yes``. See `Genre
+  Normalization (Aliases)`_ for details. Default: ``{}``.
 
 Last.fm API Key
 ~~~~~~~~~~~~~~~

@@ -16,6 +16,18 @@ New features
   ``-m``/``--min-bpm`` and ``-M``/``--max-bpm`` flags) to restrict the detected
   BPM to a range, which helps against wrong detections such as syncopated
   breakbeats.
+- :doc:`plugins/lastgenre`: Add a new setting ``failsafe`` and **enable it by
+  default**, preserving existing genres when Last.fm lookups produce no usable
+  tags (including missing API keys and API errors), or when cleanup of
+  pre-existing genres leaves no usable genres. Last.fm Pro subscription errors
+  are now logged at error level and suggest using ``cleanup_existing`` for
+  pre-existing genre tags. :bug:`7262`
+- :doc:`plugins/lastgenre`: Add an offline mode to clean up existing genres
+  without Last.fm lookups, using ``offline: yes`` or ``beet lastgenre -o``. When
+  no usable genre remains, ``failsafe`` and ``fallback`` apply as usual.
+- :doc:`plugins/lastgenre`: Add an ``extra_aliases`` option to extend the
+  built-in genre aliases with your own instead of replacing the whole table. Its
+  entries are checked first, so they can also override built-in aliases.
 
 Bug fixes
 ~~~~~~~~~
@@ -36,6 +48,12 @@ Bug fixes
 - Fix template parsing so that function arguments can contain balanced curly
   braces. For example, ``%left{foo{}bar,1}`` now evaluates to ``f`` instead of
   producing an error. :bug:`2676`
+- :doc:`plugins/lastgenre`: With ``failsafe`` enabled, preserve existing track
+  genres when an untagged album has no usable lookup results. Apply a configured
+  fallback only to tracks without genres.
+- :doc:`plugins/lastgenre`: With ``force`` disabled, no longer overwrite the
+  genres of tagged tracks with the album genre. Only untagged tracks are filled.
+  :bug:`7284`
 
 ..
     For plugin developers
@@ -107,6 +125,9 @@ New features
   can now use the ``lrclib.url`` option in the configuration file. :bug:`7118`
 - :doc:`plugins/autobpm`: Add ``-b``/``--start-bpm`` option to override
   ``beat_track_kwargs.start_bpm`` from the command line.
+- :doc:`plugins/lastgenre`: Add a new setting ``failsafe`` and enable it by
+  default, preserving existing genres when Last.fm lookups return no usable
+  tags.
 
 Bug fixes
 ~~~~~~~~~

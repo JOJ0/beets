@@ -14,6 +14,8 @@ import os
 import re
 import sys
 from collections import Counter, defaultdict
+from dataclasses import dataclass
+from enum import Enum, auto
 from functools import cached_property, singledispatchmethod
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -43,9 +45,24 @@ if TYPE_CHECKING:
     #: Genre hierarchy as list of paths from general to specific.
     #: Example: [['electronic', 'house'], ['electronic', 'techno']]
 
-    GenresWithLabel = tuple[list[str], str]
-    #: A pair of ``(genre list, label)`` returned by a genre resolution stage.
-    #: The label is used for logging and describes the source and filtering applied.
+
+class TrackUpdate(Enum):
+    """Which tracks of an album may receive the resolved album genres."""
+
+    ALL = auto()
+    #: Only tracks without genres, if any other track has some.
+    UNTAGGED = auto()
+    NONE = auto()
+
+
+@dataclass(frozen=True)
+class GenresWithLabel:
+    """Outcome of genre resolution."""
+
+    genres: list[str]
+    #: Source and filtering applied. Only meant for logging.
+    label: str
+    track_update: TrackUpdate = TrackUpdate.ALL
 
 
 class LastGenreCLIOpts(Protocol):
@@ -96,11 +113,13 @@ def get_depth(tag: str, branches: CanonTree) -> int | None:
 
 
 def sort_by_depth(tags: list[str], branches: CanonTree) -> list[str]:
-    """Given a list of tags, sort the tags by their depths in the genre tree."""
+    """Sort tags by depth, keeping tags that are not in the genre tree last."""
     depth_tag_pairs = [(get_depth(t, branches), t) for t in tags]
     depth_tag_pairs = [e for e in depth_tag_pairs if e[0] is not None]
     depth_tag_pairs.sort(reverse=True)
-    return [p[1] for p in depth_tag_pairs]
+    sorted_tags = [p[1] for p in depth_tag_pairs]
+    unranked_tags = [t for t in tags if get_depth(t, branches) is None]
+    return sorted_tags + unranked_tags
 
 
 # Main plugin logic.
@@ -120,6 +139,7 @@ class LastGenrePlugin(plugins.BeetsPlugin):
                 "min_weight": 10,
                 "count": 1,
                 "fallback": None,
+                "failsafe": True,
                 "canonical": False,
                 "cleanup_existing": False,
                 "source": "album",
@@ -131,6 +151,9 @@ class LastGenrePlugin(plugins.BeetsPlugin):
                 "pretend": False,
                 "ignorelist": {},
                 "aliases": True,
+                "offline": False,
+                "extra_aliases": {},
+                "offline": False,
             }
         )
         config["lastfm"].add({"api_key": plugins.LASTFM_KEY})
@@ -268,6 +291,11 @@ class LastGenrePlugin(plugins.BeetsPlugin):
         - mapping: an inline dict of canonical genre names to lists of regex
           patterns.
 
+        ``lastgenre.extra_aliases`` extends the built-in aliases: its
+        entries are checked before the built-in ones, so they can also
+        override them. It is ignored (with a warning) unless ``aliases`` is
+        ``yes``.
+
         The key (genre name) is used as a ``re.Match.expand()`` template,
         so ``\\1`` / ``\\g<N>`` back-references to capture groups are supported.
 
@@ -277,6 +305,24 @@ class LastGenrePlugin(plugins.BeetsPlugin):
             re.error: when a pattern is not valid regex syntax.
         """
         aliases_config = self.config["aliases"].get()
+        use_builtin = aliases_config in (True, "", None)
+
+        extra_patterns: list[AliasPatternWithReplacement] = []
+        if self.config["extra_aliases"].get():
+            if use_builtin:
+                extra_patterns = self._compile_aliases(
+                    self.config["extra_aliases"]
+                )
+                self._log.debug(
+                    "Loaded {} extra alias entries", len(extra_patterns)
+                )
+            else:
+                self._log.warning(
+                    "extra_aliases ignored: set aliases to a mapping to"
+                    " replace the built-in aliases, or use extra_aliases"
+                    " with aliases: yes to extend (prepend to) them"
+                )
+
         if aliases_config is False:
             return []
 
@@ -284,7 +330,7 @@ class LastGenrePlugin(plugins.BeetsPlugin):
         aliases_view = confuse.Configuration(
             self.config["aliases"].name, read=False
         )
-        if aliases_config in (True, "", None):
+        if use_builtin:
             self._log.debug("Loading built-in aliases")
             with Path(ALIASES_FILE).open(encoding="utf-8") as f:
                 aliases_view.set(yaml.safe_load(f))
@@ -295,10 +341,16 @@ class LastGenrePlugin(plugins.BeetsPlugin):
         else:
             aliases_view.set(aliases_config)
 
-        # Parse and compile. Raise for invalid regex!
-        raw_aliases = aliases_view.get(
-            confuse.MappingValues(confuse.Sequence(str))
-        )
+        compiled_aliases = self._compile_aliases(aliases_view)
+        self._log.debug("Loaded {} alias entries", len(compiled_aliases))
+        return extra_patterns + compiled_aliases
+
+    @staticmethod
+    def _compile_aliases(
+        view: confuse.ConfigView,
+    ) -> list[AliasPatternWithReplacement]:
+        """Parse and compile an alias mapping. Raise for invalid regex!"""
+        raw_aliases = view.get(confuse.MappingValues(confuse.Sequence(str)))
         compiled_aliases: list[AliasPatternWithReplacement] = []
         for canonical, patterns in raw_aliases.items():
             lower_canonical = canonical.lower()
@@ -306,8 +358,6 @@ class LastGenrePlugin(plugins.BeetsPlugin):
                 (re.compile(p, re.IGNORECASE), lower_canonical)
                 for p in patterns
             )
-
-        self._log.debug("Loaded {} alias entries", len(compiled_aliases))
         return compiled_aliases
 
     @property
@@ -471,9 +521,24 @@ class LastGenrePlugin(plugins.BeetsPlugin):
     @cached_property
     def fallback(self) -> GenresWithLabel:
         """Return the configured fallback genre and label."""
+        track_update = (
+            TrackUpdate.UNTAGGED if self.config["failsafe"] else TrackUpdate.ALL
+        )
         if fallback := self.config["fallback"].get():
-            return [fallback], "fallback"
-        return [], "fallback unconfigured"
+            return GenresWithLabel([fallback], "fallback", track_update)
+        return GenresWithLabel([], "fallback unconfigured", track_update)
+
+    def _last_resort(self, existing_genres: list[str]) -> GenresWithLabel:
+        """Return existing genres or the fallback as a last resort.
+
+        The ``failsafe`` option ensures that existing genres are preserved if
+        available, before resorting to the fallback.
+        """
+        if self.config["failsafe"] and existing_genres:
+            return GenresWithLabel(
+                existing_genres, "original failsafe", TrackUpdate.NONE
+            )
+        return self.fallback
 
     def _try_resolve_stage(
         self,
@@ -485,36 +550,39 @@ class LastGenrePlugin(plugins.BeetsPlugin):
         """Try to resolve genres for a given stage and log the result.
 
         If any newly fetched genres and/or existing genres are resolved, return
-        a tuple of the resolved genres and a label describing the source and
-        filtering applied. Otherwise, return ``None``.
+        the resolved genres with a label describing the source and filtering
+        applied. Otherwise, return ``None``.
         """
         resolved_genres = self._combine_resolve_and_log(
             keep_genres, new_genres, artist=artist
+        )
+        self._log.extra_debug(
+            "Resolved genres at {} stage: {}", stage_label, resolved_genres
         )
         if resolved_genres:
             suffix = "whitelist" if self.whitelist else "any"
             label = f"{stage_label}, {suffix}"
             if keep_genres:
                 label = f"keep + {label}"
-            return self._format_genres(resolved_genres), label
+            return GenresWithLabel(self._format_genres(resolved_genres), label)
         return None
 
     def _try_resolve_existing_genres(
         self, obj: LibModel, genres: list[str]
     ) -> GenresWithLabel | None:
-        """Handle existing genres when not forcing.
+        """Handle existing genres when not forcing, or when offline.
 
-        Clean up existing genres if enabled, or return them unchanged. Return
-        ``None`` if cleanup is enabled but fails to resolve, leaving fallback
-        handling to the caller.
+        Clean up existing genres if enabled or offline, or return them
+        unchanged. Return ``None`` if cleanup fails to resolve, leaving
+        fallback handling to the caller.
         """
-        if self.config["cleanup_existing"]:
+        if self.config["cleanup_existing"] or self.config["offline"]:
             keep_genres = [g.lower() for g in genres]
             return self._try_resolve_stage(
                 "cleanup", keep_genres, [], artist=self._artist_for_filter(obj)
             )
 
-        return genres, "keep any, no-force"  # type: ignore
+        return GenresWithLabel(genres, "keep any, no-force")
 
     def _try_resolve_original_fallback(
         self, obj: LibModel, genres: list[str], keep_genres: list[str]
@@ -541,7 +609,7 @@ class LastGenrePlugin(plugins.BeetsPlugin):
             ]
         )
         if valid := self._filter_valid(normalized, artist=artist):
-            return valid, "original fallback"
+            return GenresWithLabel(valid, "original fallback")
 
         # If no existing genre survived the whitelist even after aliasing,
         # try canonicalization to find a valid whitelisted parent genre.
@@ -551,7 +619,7 @@ class LastGenrePlugin(plugins.BeetsPlugin):
 
     def _try_resolve_album_stage(
         self, obj: LibModel, keep_genres: list[str]
-    ) -> tuple[list[str], str] | None:
+    ) -> GenresWithLabel | None:
         """Try to resolve album genres for an Item or Album object.
 
         Fall back to multi-valued albumartists if no genre is found for the
@@ -682,11 +750,12 @@ class LastGenrePlugin(plugins.BeetsPlugin):
             - album
             - artist, albumartist or "most popular track genre" (for VA-albums)
             - original fallback
+            - original failsafe (if enabled)
             - configured fallback
             - empty list
 
-        A `(genres, label)` pair is returned, where `label` is a string used for
-        logging. For example, "keep + artist, whitelist" indicates that existing
+        The returned `label` is a string used for logging. For example,
+        "keep + artist, whitelist" indicates that existing
         genres were combined with new last.fm genres and whitelist filtering was
         applied, while "artist, any" means only new last.fm genres are included
         and the whitelist feature was disabled.
@@ -695,12 +764,21 @@ class LastGenrePlugin(plugins.BeetsPlugin):
         new_genres = []
         existing_genres = self._get_existing_genres(obj)
 
+        if self.config["offline"]:
+            if existing_genres and (
+                resolved := self._try_resolve_existing_genres(
+                    obj, existing_genres
+                )
+            ):
+                return resolved
+            return self._last_resort(existing_genres)
+
         if existing_genres and not self.config["force"]:
             if resolved := self._try_resolve_existing_genres(
                 obj, existing_genres
             ):
                 return resolved
-            return self.fallback
+            return self._last_resort(existing_genres)
 
         keep_genres = (
             [g.lower() for g in existing_genres]
@@ -743,19 +821,21 @@ class LastGenrePlugin(plugins.BeetsPlugin):
         ):
             return resolved
 
-        return self.fallback
+        return self._last_resort(existing_genres)
 
     # Beets plugin hooks and CLI.
 
-    def _fetch_and_log_genre(self, obj: LibModel) -> None:
+    def _fetch_and_log_genre(self, obj: LibModel) -> GenresWithLabel:
         """Fetch genre and log it."""
         self._log.info(str(obj))
-        obj.genres, label = self._get_genre(obj)
-        self._log.debug("Resolved ({}): {}", label, obj.genres)
+        result = self._get_genre(obj)
+        obj.genres = result.genres
+        self._log.debug("Resolved ({}): {}", result.label, obj.genres)
 
         # Printing during an import clutters the importer's prompt.
         if self._log.isEnabledFor(logging.INFO):
             ui.show_model_changes(obj, fields=["genres"], print_obj=False)
+        return result
 
     @singledispatchmethod
     def _process(self, obj: LibModel, write: bool) -> None:
@@ -771,16 +851,52 @@ class LastGenrePlugin(plugins.BeetsPlugin):
 
     @_process.register
     def _process_album(self, obj: Album, write: bool) -> None:
-        """Process an entire album."""
-        self._fetch_and_log_genre(obj)
+        """Process an entire album.
+
+        For album- or artist-level sources, tracks inherit the album's genres
+        as far as the result's ``track_update`` allows.
+        """
+        result = self._fetch_and_log_genre(obj)
         if "track" in self.sources:
             for item in obj.items():
                 self._process(item, write)
 
-        if not self.config["pretend"]:
-            obj.try_sync(
-                write=write, move=False, inherit="track" not in self.sources
-            )
+        if self.config["pretend"]:
+            return
+
+        tracks_should_inherit = (
+            "track" not in self.sources
+            and result.track_update is not TrackUpdate.NONE
+        )
+        keeps_tagged = result.track_update is TrackUpdate.UNTAGGED or not (
+            self.config["force"] or self.config["cleanup_existing"]
+        )
+        # Albums are always dirty, so even unchanged album genres would be
+        # inherited and overwrite tagged tracks.
+        if tracks_should_inherit and keeps_tagged:
+            any_track_tagged = self._fill_untagged_tracks(obj)
+            tracks_should_inherit = not any_track_tagged
+
+        obj.try_sync(write=write, move=False, inherit=tracks_should_inherit)
+
+    def _fill_untagged_tracks(self, album: Album) -> bool:
+        """Copy album genres to untagged tracks if any track is tagged.
+
+        Return whether any track already had genres, in which case album-wide
+        inheritance must be skipped to preserve them.
+        """
+        items = [
+            (item, self._get_existing_genres(item)) for item in album.items()
+        ]
+        if not any(genres for _, genres in items):
+            return False
+
+        for item, genres in items:
+            if not genres and album.genres:
+                item.genres = album.genres
+                # Save now: album sync reloads tracks before writing.
+                item.store()
+        return True
 
     def commands(self) -> list[ui.Subcommand]:
         lastgenre_cmd = ui.Subcommand("lastgenre", help="fetch genres")
@@ -839,12 +955,23 @@ class LastGenrePlugin(plugins.BeetsPlugin):
             dest="album",
             help="match albums instead of items (default)",
         )
+        lastgenre_cmd.parser.add_option(
+            "-o",
+            "--offline",
+            dest="offline",
+            action="store_true",
+            help="cleanup existing genres only, no network lookups",
+        )
         lastgenre_cmd.parser.set_defaults(album=True)
 
         def lastgenre_func(
             lib: library.Library, opts: LastGenreCLIOpts, args: list[str]
         ) -> None:
             self.config.set_args(vars(opts))
+
+            if self.config["offline"]:
+                self.config["force"] = False
+                self.config["cleanup_existing"] = True
 
             method = lib.albums if opts.album else lib.items
             for obj in ui.track(method(args), "Fetching genres..."):

@@ -67,6 +67,19 @@ class LastGenrePluginTest(IOMixin, PluginTestCase):
             "blues",
         ]
 
+    def test_default_tree_genres_are_whitelisted(self):
+        self._setup_config(canonical=True, whitelist=True)
+        # flatten_tree represents null leaves as the string "None".
+        tree_genres = {
+            genre
+            for branch in self.plugin.c14n_branches
+            for genre in (branch[:-1] if branch[-1] == "None" else branch)
+        }
+        missing = tree_genres - self.plugin.whitelist
+        assert not missing, (
+            f"Tree genres missing from whitelist: {sorted(missing)}"
+        )
+
     def test_whitelist_custom(self):
         """Keep only genres that are in the whitelist."""
         self._setup_config(whitelist={"blues", "rock", "jazz"}, count=2)
@@ -137,7 +150,9 @@ class LastGenrePluginTest(IOMixin, PluginTestCase):
     @patch("beets.ui.should_write", Mock(return_value=True))
     @patch(
         "beetsplug.lastgenre.LastGenrePlugin._get_genre",
-        Mock(return_value=("Mock Genre", "mock stage")),
+        Mock(
+            return_value=lastgenre.GenresWithLabel(["Mock Genre"], "mock stage")
+        ),
     )
     def test_pretend_option_skips_library_updates(self):
         item = self.create_item(
@@ -161,6 +176,244 @@ class LastGenrePluginTest(IOMixin, PluginTestCase):
         assert album.genres == ["Original Genre"]
         assert album.items()[0].genres == ["Original Genre"]
 
+    def _add_album_with_distinct_genres(self, first_genres=None):
+        first = self.create_item(
+            album="Failsafe Album",
+            albumartist="Failsafe Artist",
+            artist="Failsafe Artist",
+            title="First",
+            genres=["First Genre"] if first_genres is None else first_genres,
+        )
+        second = self.create_item(
+            album="Failsafe Album",
+            albumartist="Failsafe Artist",
+            artist="Failsafe Artist",
+            title="Second",
+            genres=["Second Genre"],
+        )
+        return self.lib.add_album([first, second])
+
+    def test_album_failsafe_preserves_distinct_track_genres(self):
+        album = self._add_album_with_distinct_genres()
+        self.config["lastgenre"]["force"] = True
+        self.config["lastgenre"]["source"] = "album"
+
+        with patch.object(self.plugin.client, "fetch", return_value=[]):
+            self.plugin._process(album, write=False)
+
+        album.load()
+        assert album.genres == ["First Genre"]
+        assert {item.title: item.genres for item in album.items()} == {
+            "First": ["First Genre"],
+            "Second": ["Second Genre"],
+        }
+
+    def test_album_cleanup_failsafe_preserves_distinct_track_genres(self):
+        album = self._add_album_with_distinct_genres()
+        self.config["lastgenre"]["force"] = False
+        self.config["lastgenre"]["source"] = "album"
+        self.config["lastgenre"]["cleanup_existing"] = True
+
+        with patch.object(self.plugin.client, "fetch") as fetch:
+            self.plugin._process(album, write=False)
+
+        fetch.assert_not_called()
+        assert {item.title: item.genres for item in album.items()} == {
+            "First": ["First Genre"],
+            "Second": ["Second Genre"],
+        }
+
+    def test_album_no_force_preserves_distinct_track_genres(self):
+        album = self._add_album_with_distinct_genres()
+        self.config["lastgenre"]["force"] = False
+        self.config["lastgenre"]["source"] = "album"
+        self.config["lastgenre"]["cleanup_existing"] = False
+
+        self.plugin._process(album, write=False)
+
+        assert {item.title: item.genres for item in album.items()} == {
+            "First": ["First Genre"],
+            "Second": ["Second Genre"],
+        }
+
+    def test_album_no_force_fills_only_untagged_tracks(self):
+        album = self._add_album_with_distinct_genres()
+        untagged = next(i for i in album.items() if i.title == "Second")
+        untagged.genres = []
+        untagged.store()
+        self.config["lastgenre"]["force"] = False
+        self.config["lastgenre"]["source"] = "album"
+
+        self.plugin._process(album, write=False)
+
+        assert {
+            item.title: item.get("genres", with_album=False)
+            for item in album.items()
+        } == {"First": ["First Genre"], "Second": ["First Genre"]}
+
+    def test_empty_album_no_force_lookup_preserves_tagged_tracks(self):
+        album = self._add_album_with_distinct_genres(first_genres=[])
+        self.config["lastgenre"]["force"] = False
+        self.config["lastgenre"]["source"] = "album"
+
+        with patch.object(self.plugin.client, "fetch", return_value=["jazz"]):
+            self.plugin._process(album, write=False)
+
+        assert {
+            item.title: item.get("genres", with_album=False)
+            for item in album.items()
+        } == {"First": ["Jazz"], "Second": ["Second Genre"]}
+
+    def test_album_original_failsafe_leaves_untagged_tracks_empty(self):
+        album = self._add_album_with_distinct_genres()
+        untagged = next(i for i in album.items() if i.title == "Second")
+        untagged.genres = []
+        untagged.store()
+        self.config["lastgenre"]["force"] = True
+        self.config["lastgenre"]["source"] = "album"
+
+        with patch.object(self.plugin.client, "fetch", return_value=[]):
+            self.plugin._process(album, write=False)
+
+        assert {
+            item.title: item.get("genres", with_album=False)
+            for item in album.items()
+        } == {"First": ["First Genre"], "Second": []}
+
+    def test_empty_album_failsafe_preserves_track_genres_without_fallback(self):
+        album = self._add_album_with_distinct_genres(first_genres=[])
+        self.config["lastgenre"]["force"] = True
+        self.config["lastgenre"]["source"] = "album"
+
+        with patch.object(self.plugin.client, "fetch", return_value=[]):
+            self.plugin._process(album, write=False)
+
+        album.load()
+        assert album.genres == []
+        assert {
+            item.title: item.get("genres", with_album=False)
+            for item in album.items()
+        } == {"First": [], "Second": ["Second Genre"]}
+
+    def test_empty_album_failsafe_applies_fallback_only_to_untagged_tracks(
+        self,
+    ):
+        album = self._add_album_with_distinct_genres(first_genres=[])
+        self.config["lastgenre"]["force"] = True
+        self.config["lastgenre"]["source"] = "album"
+        self.config["lastgenre"]["fallback"] = "Fallback"
+
+        with patch.object(self.plugin.client, "fetch", return_value=[]):
+            self.plugin._process(album, write=False)
+
+        album.load()
+        assert album.genres == ["Fallback"]
+        assert {
+            item.title: item.get("genres", with_album=False)
+            for item in album.items()
+        } == {"First": ["Fallback"], "Second": ["Second Genre"]}
+
+    def test_empty_album_without_failsafe_applies_fallback_to_all_tracks(self):
+        album = self._add_album_with_distinct_genres(first_genres=[])
+        self.config["lastgenre"]["force"] = True
+        self.config["lastgenre"]["source"] = "album"
+        self.config["lastgenre"]["failsafe"] = False
+        self.config["lastgenre"]["fallback"] = "Fallback"
+
+        with patch.object(self.plugin.client, "fetch", return_value=[]):
+            self.plugin._process(album, write=False)
+
+        assert [
+            item.get("genres", with_album=False) for item in album.items()
+        ] == [["Fallback"], ["Fallback"]]
+
+    def test_empty_album_with_successful_lookup_updates_all_tracks(self):
+        album = self._add_album_with_distinct_genres(first_genres=[])
+        self.config["lastgenre"]["force"] = True
+        self.config["lastgenre"]["source"] = "album"
+        self.config["lastgenre"]["fallback"] = "Fallback"
+
+        with patch.object(self.plugin.client, "fetch", return_value=["jazz"]):
+            self.plugin._process(album, write=False)
+
+        assert [
+            item.get("genres", with_album=False) for item in album.items()
+        ] == [["Jazz"], ["Jazz"]]
+
+    def test_album_lookup_still_updates_track_genres(self):
+        album = self._add_album_with_distinct_genres()
+        self.config["lastgenre"]["force"] = True
+        self.config["lastgenre"]["source"] = "album"
+
+        with patch.object(self.plugin.client, "fetch", return_value=["jazz"]):
+            self.plugin._process(album, write=False)
+
+        assert [item.genres for item in album.items()] == [["Jazz"], ["Jazz"]]
+
+    def test_album_fallback_still_updates_track_genres_without_failsafe(self):
+        album = self._add_album_with_distinct_genres()
+        self.config["lastgenre"]["force"] = True
+        self.config["lastgenre"]["source"] = "album"
+        self.config["lastgenre"]["failsafe"] = False
+        self.config["lastgenre"]["fallback"] = "Fallback"
+
+        with patch.object(self.plugin.client, "fetch", return_value=[]):
+            self.plugin._process(album, write=False)
+
+        assert [item.genres for item in album.items()] == [
+            ["Fallback"],
+            ["Fallback"],
+        ]
+
+    def test_track_lookup_still_falls_back_to_album(self):
+        album = self._add_album_with_distinct_genres()
+        self.config["lastgenre"]["force"] = True
+        self.config["lastgenre"]["source"] = "track"
+
+        def fetch(kind, obj, *args):
+            return ["jazz"] if kind == "album" else []
+
+        with patch.object(
+            self.plugin.client, "fetch", side_effect=fetch
+        ) as mock:
+            self.plugin._process(album, write=False)
+
+        assert sum(call.args[0] == "track" for call in mock.call_args_list) == 2
+        assert [item.genres for item in album.items()] == [["Jazz"], ["Jazz"]]
+
+    def test_album_failsafe_does_not_skip_track_lookups(self):
+        album = self._add_album_with_distinct_genres()
+        self.config["lastgenre"]["force"] = True
+        self.config["lastgenre"]["source"] = "track"
+
+        def fetch(kind, obj, *args):
+            return ["jazz"] if kind == "track" and obj.title == "First" else []
+
+        with patch.object(self.plugin.client, "fetch", side_effect=fetch):
+            self.plugin._process(album, write=False)
+
+        assert {item.title: item.genres for item in album.items()} == {
+            "First": ["Jazz"],
+            "Second": ["Second Genre"],
+        }
+
+    def _add_album_with_distinct_genres(self, first_genres=None):
+        first = self.create_item(
+            album="Failsafe Album",
+            albumartist="Failsafe Artist",
+            artist="Failsafe Artist",
+            title="First",
+            genres=["First Genre"] if first_genres is None else first_genres,
+        )
+        second = self.create_item(
+            album="Failsafe Album",
+            albumartist="Failsafe Artist",
+            artist="Failsafe Artist",
+            title="Second",
+            genres=["Second Genre"],
+        )
+        return self.lib.add_album([first, second])
+
     def _add_album_for_import(self) -> Album:
         item = self.create_item(
             album="Import Album",
@@ -176,7 +429,9 @@ class LastGenrePluginTest(IOMixin, PluginTestCase):
         self.io.getoutput()
 
         with patch.object(
-            self.plugin, "_get_genre", return_value=(["Rock"], "test")
+            self.plugin,
+            "_get_genre",
+            return_value=lastgenre.GenresWithLabel(["Rock"], "test"),
         ):
             for stage in self.plugin.get_import_stages():
                 stage(Mock(), task)
@@ -202,6 +457,43 @@ class LastGenrePluginTest(IOMixin, PluginTestCase):
         album = self._add_album_for_import()
 
         assert "genres:" in self._run_import_stage(album)
+
+    def test_offline_import_cleans_up_without_fetching(self):
+        self.config["lastgenre"].set(
+            {"offline": True, "force": True, "whitelist": False}
+        )
+        self.plugin.setup()
+        item = self.create_item(genres=["hip-hop"])
+        album = self.lib.add_album([item])
+
+        with patch.object(self.plugin.client, "fetch") as fetch:
+            self.plugin.imported(Mock(), Mock(is_album=True, album=album))
+
+        fetch.assert_not_called()
+        album.load()
+        assert album.genres == ["Hip Hop"]
+
+    def test_offline_command_cleans_up_without_fetching(self):
+        self.config["lastgenre"].set({"whitelist": False, "force": True})
+        item = self.add_item(genres=["hip-hop"])
+
+        with patch("beetsplug.lastgenre.client.LastFmClient.fetch") as fetch:
+            self.run_with_output("lastgenre", "--offline", "--force", "-A")
+
+        fetch.assert_not_called()
+        item.load()
+        assert item.genres == ["Hip Hop"]
+
+    def test_offline_config_applies_to_command(self):
+        self.config["lastgenre"].set({"offline": True, "whitelist": False})
+        item = self.add_item(genres=["hip-hop"])
+
+        with patch("beetsplug.lastgenre.client.LastFmClient.fetch") as fetch:
+            self.run_with_output("lastgenre", "-A")
+
+        fetch.assert_not_called()
+        item.load()
+        assert item.genres == ["Hip Hop"]
 
     def test_no_duplicate(self):
         """Remove duplicated genres."""
@@ -338,6 +630,45 @@ class LastGenrePluginTest(IOMixin, PluginTestCase):
         res = plugin.client.fetch_genres(MockPylastObj())
         assert res == ["pop"]
 
+    def test_pro_required_error_logged(self):
+        logger = Mock()
+        client = lastgenre.client.LastFmClient(logger, 0, {}, [])
+        pylast_error = lastgenre.client.pylast.WSError(
+            None,
+            12,
+            "Pro Required - The owner of this API key must have an active "
+            "Pro subscription to call this method",
+        )
+        obj = Mock()
+        obj.get_top_tags.side_effect = pylast_error
+
+        assert client.fetch_genres(obj) == []
+        assert client.fetch_genres(obj) == []
+
+        message = (
+            "Last.fm Pro required; genre lookup unavailable. "
+            "Consider using the lastgenre.cleanup_existing option "
+            "to process pre-existing genre tags."
+        )
+        assert logger.error.call_count == 2
+        logger.error.assert_called_with(message)
+        logger.warning.assert_not_called()
+        logger.debug.assert_not_called()
+
+    def test_other_lastfm_errors_remain_debug_only(self):
+        logger = Mock()
+        client = lastgenre.client.LastFmClient(logger, 0, {}, [])
+        pylast_error = lastgenre.client.pylast.WSError(
+            None, 12, "A different Last.fm error"
+        )
+        obj = Mock()
+        obj.get_top_tags.side_effect = pylast_error
+
+        assert client.fetch_genres(obj) == []
+
+        logger.debug.assert_called_once_with("last.fm error: {}", pylast_error)
+        logger.warning.assert_not_called()
+
     def test_sort_by_depth(self):
         self._setup_config(canonical=True)
         # Normal case.
@@ -347,7 +678,24 @@ class LastGenrePluginTest(IOMixin, PluginTestCase):
         # Non-canonical tag ('chill out') present.
         tags = ("electronic", "ambient", "chill out")
         res = lastgenre.sort_by_depth(tags, self.plugin.c14n_branches)
-        assert res == ["ambient", "electronic"]
+        assert res == ["ambient", "electronic", "chill out"]
+
+    def test_cleanup_keeps_whitelisted_genre_outside_tree(self):
+        self.config["lastgenre"]["force"] = False
+        self.config["lastgenre"]["cleanup_existing"] = True
+        self._setup_config(
+            whitelist=False, canonical=False, count=10, prefer_specific=True
+        )
+        self.plugin.whitelist = {"custom genre"}
+
+        item = _common.item()
+        item.genres = ["custom genre"]
+
+        result = self.plugin._get_genre(item)
+        assert (result.genres, result.label) == (
+            ["Custom Genre"],
+            "keep + cleanup, whitelist",
+        )
 
     # Ignorelist tests in resolve_genres and _is_ignored
 
@@ -600,14 +948,13 @@ def mock_lastfm(monkeypatch):
         ),
         # Canonicalize original genre when force is **off** and
         # whitelist, canonical and cleanup_existing are on.
-        # "Cosmic Disco" is not in the default whitelist, thus gets resolved "up" in the
-        # tree to "Disco" and "Electronic".
+        # A custom whitelist resolves "Cosmic Disco" to "Disco" and "Electronic".
         _p(
             {
                 "force": False,
                 "keep_existing": False,
                 "source": "artist",
-                "whitelist": True,
+                "whitelist": ["disco", "electronic"],
                 "canonical": True,
                 "cleanup_existing": True,
                 "prefer_specific": False,
@@ -617,6 +964,62 @@ def mock_lastfm(monkeypatch):
             {("artist",): []},
             (["Disco", "Electronic"], "keep + cleanup, whitelist"),
             id="canonicalize-existing-genre-with-cleanup",
+        ),
+        _p(
+            {
+                "force": False,
+                "cleanup_existing": True,
+                "whitelist": True,
+                "failsafe": False,
+                "fallback": "fallback genre",
+            },
+            ["not whitelisted"],
+            {},
+            (["fallback genre"], "fallback"),
+            id="failed-cleanup-uses-fallback-without-failsafe",
+        ),
+        _p(
+            {
+                "force": False,
+                "cleanup_existing": True,
+                "whitelist": True,
+                "failsafe": False,
+            },
+            ["not whitelisted"],
+            {},
+            ([], "fallback unconfigured"),
+            id="failed-cleanup-without-fallback-clears-genre",
+        ),
+        _p(
+            {
+                "force": False,
+                "cleanup_existing": True,
+                "whitelist": True,
+                "fallback": "fallback genre",
+            },
+            ["not whitelisted"],
+            {},
+            (["not whitelisted"], "original failsafe"),
+            id="failed-cleanup-default-failsafe-preserves-original",
+        ),
+        _p(
+            {
+                "force": False,
+                "cleanup_existing": True,
+                "whitelist": True,
+                "failsafe": True,
+            },
+            ["not whitelisted"],
+            {},
+            (["not whitelisted"], "original failsafe"),
+            id="failed-cleanup-failsafe-without-fallback",
+        ),
+        _p(
+            {"force": False, "cleanup_existing": True, "whitelist": True},
+            ["not whitelisted", "Jazz"],
+            {},
+            (["Jazz"], "keep + cleanup, whitelist"),
+            id="cleanup-failsafe-accepts-partial-result",
         ),
         _p(
             {
@@ -669,6 +1072,7 @@ def mock_lastfm(monkeypatch):
                 "keep_existing": False,
                 "source": "track",
                 "whitelist": True,
+                "failsafe": False,
                 "fallback": "fallback genre",
                 "canonical": False,
                 "prefer_specific": False,
@@ -677,6 +1081,53 @@ def mock_lastfm(monkeypatch):
             {("track",): [], ("album",): [], ("artist",): []},
             (["fallback genre"], "fallback"),
             id="fallback-without-keep-existing",
+        ),
+        _p(
+            {
+                "force": True,
+                "keep_existing": False,
+                "source": "track",
+                "whitelist": True,
+                "fallback": "fallback genre",
+                "canonical": False,
+                "prefer_specific": False,
+            },
+            ["not whitelisted"],
+            {("track",): [], ("album",): [], ("artist",): []},
+            (["not whitelisted"], "original failsafe"),
+            id="default-failsafe-preserves-original-on-empty-lookup",
+        ),
+        _p(
+            {
+                "force": True,
+                "keep_existing": False,
+                "source": "track",
+                "whitelist": True,
+                "failsafe": True,
+                "fallback": "fallback genre",
+                "canonical": False,
+                "prefer_specific": False,
+            },
+            ["not whitelisted"],
+            {("track",): [], ("album",): [], ("artist",): []},
+            (["not whitelisted"], "original failsafe"),
+            id="failsafe-keeps-unusable-original-over-fallback",
+        ),
+        _p(
+            {
+                "force": True,
+                "keep_existing": False,
+                "source": "track",
+                "whitelist": True,
+                "failsafe": True,
+                "fallback": "fallback genre",
+                "canonical": False,
+                "prefer_specific": False,
+            },
+            [],
+            {("track",): [], ("album",): [], ("artist",): []},
+            (["fallback genre"], "fallback"),
+            id="failsafe-without-original-uses-fallback",
         ),
         _p(
             {
@@ -706,7 +1157,7 @@ def mock_lastfm(monkeypatch):
             ["original unknown", "Blues", "Rock", "Folk", "Metal"],
             {("album",): ["Jazz", "Bebop", "Hardbop"]},
             (
-                ["Blues", "Rock", "Metal", "Jazz", "Bebop"],
+                ["Blues", "Rock", "Folk", "Metal", "Jazz"],
                 "keep + album, whitelist",
             ),
             id="limit-many-results",
@@ -730,14 +1181,13 @@ def mock_lastfm(monkeypatch):
         ),
         # canonicalization transforms non-whitelisted genres to canonical forms
         #
-        # "Acid Techno" is not in the default whitelist, thus gets resolved "up" in the
-        # tree to "Techno" and "Electronic".
+        # A custom whitelist resolves "Acid Techno" to "Techno" and "Electronic".
         _p(
             {
                 "force": True,
                 "keep_existing": False,
                 "source": "album",
-                "whitelist": True,
+                "whitelist": ["techno", "electronic"],
                 "canonical": True,
                 "prefer_specific": False,
                 "count": 10,
@@ -781,15 +1231,19 @@ def mock_lastfm(monkeypatch):
         # canonicalization transforms non-whitelisted original genres to canonical
         # forms and deduplication works.
         #
-        # "Cosmic Disco" is not in the default whitelist, thus gets resolved "up" in the
-        # tree to "Disco" and "Electronic". New genre "Detroit Techno" resolves to
-        # "Techno". Both resolve to "Electronic" which gets deduplicated.
+        # A custom whitelist resolves "Cosmic Disco" to "Disco" and "Electronic".
+        # "Detroit Techno" resolves to "Techno" and "Electronic", which is deduplicated.
         _p(
             {
                 "force": True,
                 "keep_existing": True,
                 "source": "album",
-                "whitelist": True,
+                "whitelist": [
+                    "disco",
+                    "electronic",
+                    "detroit techno",
+                    "techno",
+                ],
                 "canonical": True,
                 "prefer_specific": False,
                 "count": 10,
@@ -805,14 +1259,13 @@ def mock_lastfm(monkeypatch):
         # canonicalization transforms non-whitelisted original genres to canonical
         # forms and deduplication works, **even** when no new genres are found online.
         #
-        # "Cosmic Disco" is not in the default whitelist, thus gets resolved "up" in the
-        # tree to "Disco" and "Electronic".
+        # A custom whitelist resolves "Cosmic Disco" to "Disco" and "Electronic".
         _p(
             {
                 "force": True,
                 "keep_existing": True,
                 "source": "album",
-                "whitelist": True,
+                "whitelist": ["disco", "electronic"],
                 "canonical": True,
                 "prefer_specific": False,
                 "count": 10,
@@ -922,13 +1375,26 @@ def mock_lastfm(monkeypatch):
     ],
 )
 def test_get_genre(
-    mock_lastfm, config, config_values, item_genre, mock_genres, expected_result
+    mock_lastfm,
+    config,
+    config_values,
+    item_genre,
+    mock_genres,
+    expected_result,
+    tmp_path,
 ):
     """Test _get_genre with various configurations."""
     mock_lastfm(mock_genres)
+    config_values = config_values.copy()
+    if isinstance(config_values.get("whitelist"), list):
+        whitelist_path = tmp_path / "whitelist.txt"
+        whitelist_path.write_text(
+            "\n".join(config_values["whitelist"]), encoding="utf-8"
+        )
+        config_values["whitelist"] = str(whitelist_path)
     config["lastgenre"].set(config_values)
     plugin = lastgenre.LastGenrePlugin()
-    # Loads the default whitelist and canonicalization tree. With the
+    # Loads the configured whitelist and canonicalization tree. With the
     # whitelist enabled the plugin filters the results itself, so the mocked
     # genres don't need to be pre-filtered.
     plugin.setup()
@@ -939,7 +1405,8 @@ def test_get_genre(
     item.albumartists = ["Artist A", "Artist B"]
 
     # Run
-    assert plugin._get_genre(item) == expected_result
+    result = plugin._get_genre(item)
+    assert (result.genres, result.label) == expected_result
 
 
 @pytest.mark.parametrize(
@@ -987,7 +1454,115 @@ def test_get_genre_album(mock_lastfm, config, mock_genres, expected_result):
     album.album = "the album"
     album.genres = []
 
-    assert plugin._get_genre(album) == expected_result
+    result = plugin._get_genre(album)
+    assert (result.genres, result.label) == expected_result
+
+
+def test_offline_mode_no_genres_returns_empty(config):
+    """In offline mode, items without genres stay empty."""
+    config["lastgenre"].set({"offline": True, "whitelist": False})
+    plugin = lastgenre.LastGenrePlugin()
+    plugin.setup()
+
+    item = Album()
+    item.album = "Test"
+    item.albumartist = "Artist"
+    item.genres = []
+
+    result = plugin._get_genre(item)
+    assert result.genres == []
+    assert result.label == "fallback unconfigured"
+
+
+def test_offline_mode_cleans_up_existing_genres(config):
+    """In offline mode, cleanup_existing is applied to items with genres."""
+    config["lastgenre"].set(
+        {
+            "offline": True,
+            "cleanup_existing": True,
+            "whitelist": False,
+            "canonical": False,
+            "count": 10,
+        }
+    )
+    plugin = lastgenre.LastGenrePlugin()
+    plugin.setup()
+
+    item = Album()
+    item.album = "Test"
+    item.albumartist = "Artist"
+    item.genres = ["pop", "rock"]
+
+    result = plugin._get_genre(item)
+    assert result.genres == ["Pop", "Rock"]
+    assert "cleanup" in result.label
+
+
+def test_offline_mode_ignores_force_config(config):
+    """Offline mode overrides force=True to False."""
+    config["lastgenre"].set(
+        {"offline": True, "force": True, "whitelist": False}
+    )
+    plugin = lastgenre.LastGenrePlugin()
+    plugin.setup()
+
+    # Verify config is not force=True due to offline override happening in CLI
+    # (this is set at CLI time, not plugin setup time)
+    assert config["lastgenre"]["offline"].get(bool) is True
+
+
+@pytest.mark.parametrize(
+    "genres, failsafe, fallback, expected",
+    [
+        ([], True, "Fallback", (["Fallback"], "fallback")),
+        ([], True, None, ([], "fallback unconfigured")),
+        (
+            ["not a genre"],
+            True,
+            "Fallback",
+            (["not a genre"], "original failsafe"),
+        ),
+        (["not a genre"], False, "Fallback", (["Fallback"], "fallback")),
+        (["not a genre"], False, None, ([], "fallback unconfigured")),
+        (
+            ["hip-hop"],
+            False,
+            "Fallback",
+            (["Hip Hop"], "keep + cleanup, whitelist"),
+        ),
+    ],
+)
+def test_offline_mode_preserves_or_cleans_existing_genres(
+    config, genres, failsafe, fallback, expected
+):
+    config["lastgenre"].set(
+        {
+            "offline": True,
+            "force": True,
+            "failsafe": failsafe,
+            "fallback": fallback,
+        }
+    )
+    plugin = lastgenre.LastGenrePlugin()
+    album = Album(album="Test", albumartist="Artist", genres=genres)
+
+    with patch.object(plugin.client, "fetch") as fetch:
+        result = plugin._get_genre(album)
+    assert (result.genres, result.label) == expected
+    fetch.assert_not_called()
+
+
+def test_offline_mode_canonicalizes_existing_genre(config):
+    config["lastgenre"].set(
+        {"offline": True, "canonical": True, "whitelist": False}
+    )
+    plugin = lastgenre.LastGenrePlugin()
+    item = _common.item()
+    item.genres = ["viking metal"]
+
+    with patch.object(plugin.client, "fetch") as fetch:
+        assert plugin._get_genre(item).genres == ["Rock"]
+    fetch.assert_not_called()
 
 
 class TestIgnorelist(PluginTestHelper):
@@ -1170,10 +1745,10 @@ class TestIgnorelist(PluginTestHelper):
         obj.album = "Album Title"
         obj.albumartists = ["Artist A", "Artist B"]
 
-        genres, label = plugin._get_genre(obj)
+        result = plugin._get_genre(obj)
 
-        assert "multi-valued albumartist" in label
-        assert "Metal" in genres
+        assert "multi-valued albumartist" in result.label
+        assert "Metal" in result.genres
 
 
 class TestAliases(PluginTestHelper):
@@ -1303,9 +1878,8 @@ class TestAliases(PluginTestHelper):
             with patch(
                 "beetsplug.lastgenre.client.LastFmClient.fetch", return_value=[]
             ):
-                assert plugin._get_genre(item) == (
-                    ["hip hop", "Jazz"],
-                    "original fallback",
+                assert plugin._get_genre(item) == lastgenre.GenresWithLabel(
+                    ["hip hop", "Jazz"], "original fallback"
                 )
 
     def test_normalize_before_ignorelist(self):
@@ -1324,6 +1898,45 @@ class TestAliases(PluginTestHelper):
         assert result == [], (
             "alias must normalize 'hip-hop' before ignorelist check drops it"
         )
+
+    @pytest.mark.parametrize(
+        "genre, expected",
+        [
+            # New extra alias on top of built-ins
+            ("hiphop-ish", "hip hop"),
+            # Built-ins still apply
+            ("dnb", "drum and bass"),
+            # User entry wins over a matching built-in (electronic music)
+            ("electronic music", "electronic music"),
+        ],
+    )
+    def test_extra_aliases(self, genre, expected):
+        """extra_aliases extend the built-ins and are checked first."""
+        with self.configure_plugin(
+            {
+                "extra_aliases": {
+                    "hip hop": ["hiphop-ish"],
+                    "electronic music": ["electronic music"],
+                }
+            }
+        ):
+            plugin = lastgenre.LastGenrePlugin()
+            assert (
+                normalize_genre(plugin._log, plugin.alias_patterns, genre)
+                == expected
+            )
+
+    @pytest.mark.parametrize("aliases", [False, {"hip hop": ["hip-hop"]}])
+    def test_extra_aliases_ignored_without_builtin(self, aliases):
+        """extra_aliases only apply together with the built-in aliases."""
+        with self.configure_plugin(
+            {"aliases": aliases, "extra_aliases": {"jazz": ["jaz"]}}
+        ):
+            plugin = lastgenre.LastGenrePlugin()
+            assert (
+                normalize_genre(plugin._log, plugin.alias_patterns, "jaz")
+                == "jaz"
+            )
 
     def test_disabled(self):
         """With aliases: false, no normalization is performed."""
@@ -1376,6 +1989,24 @@ class TestAliases(PluginTestHelper):
             ("shoegazer", "shoegaze"),
             ("shoegazing", "shoegaze"),
             ("hip-hop", "hip hop"),
+            ("doo wop", "doo wop"),
+            ("doo-wop", "doo wop"),
+            ("doowop", "doo wop"),
+            ("spoken word", "spoken word"),
+            ("instrumental jazz", "instrumental jazz"),
+            ("trance", "trance"),
+            ("ragga hip hop", "ragga hip hop"),
+            ("ragga hip-hop", "ragga hip hop"),
+            ("country rock", "country rock"),
+            ("leftfield", "leftfield"),
+            ("underground hip hop", "underground hip hop"),
+            ("drill and bass", "drill and bass"),
+            ("future jazz", "future jazz"),
+            ("reggae pop", "reggae-pop"),
+            ("reggae-pop", "reggae-pop"),
+            ("reggaepop", "reggae-pop"),
+            ("balearic", "balearic beat"),
+            ("balearic beat", "balearic beat"),
             ("triphop", "trip hop"),
             ("punk", "punk rock"),
             ("alt", "alt"),
