@@ -20,6 +20,7 @@ You can also add custom commands for a specific extension, like this:
 
     badfiles:
         check_on_import: yes
+        color: yes
         import_action_on_error: skip
         import_action_on_warning: continue
         commands:
@@ -38,6 +39,10 @@ and errors will be presented when selecting a tagging option.
 automatic action on warnings and errors. Both options default to ``ask``. Valid
 options for both ``import_action_on_(warning|error)`` are ``ask skip abort
 continue``.
+
+Set ``color: no`` to disable colored output of this plugin. The global
+``ui.color`` option and the ``NO_COLOR`` environment variable are respected as
+well.
 
 .. _flac: https://xiph.org/flac/
 
@@ -79,3 +84,5 @@ middle of a file, this is a bad sign.
 By default, only errors for the bad files will be shown. In order for the
 results for all of the checked files to be seen, including the uncorrupted ones,
 use the ``-v`` or ``--verbose`` option.
+
+Use the ``--no-color`` option to disable colored output for a single run.

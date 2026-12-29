@@ -28,6 +28,8 @@ New features
 - :doc:`plugins/lastgenre`: Add an ``extra_aliases`` option to extend the
   built-in genre aliases with your own instead of replacing the whole table. Its
   entries are checked first, so they can also override built-in aliases.
+- :doc:`plugins/badfiles`: Add a ``color`` option and a ``--no-color`` flag to
+  disable colored output.
 
 Bug fixes
 ~~~~~~~~~

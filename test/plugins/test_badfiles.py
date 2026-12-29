@@ -39,6 +39,16 @@ class BadFilesPluginTest(PluginTestCase):
 
         assert result == importer.Action.SKIP
 
+    def test_color_option_disables_colors(self):
+        plugin = BadFiles()
+        self.config["ui"]["color"] = True
+
+        with patch.dict("os.environ", clear=True):
+            assert "\x1b" in plugin.colorize("text_error", "x")
+
+            plugin.config["color"] = False
+            assert plugin.colorize("text_error", "x") == "x"
+
     def test_run_command_detaches_stdin(self):
         # The checker commands are non-interactive; run_command must detach
         # stdin from the terminal so a checker cannot leave the TTY in a

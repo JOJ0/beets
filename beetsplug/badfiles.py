@@ -21,7 +21,7 @@ from beets import config, importer, ui
 from beets.plugins import BeetsPlugin
 from beets.ui import Subcommand
 from beets.util import displayable_path, par_map
-from beets.util.color import colorize
+from beets.util.color import ColorName, colorize
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -35,6 +35,7 @@ ImportAction = Literal["abort", "skip", "continue"]
 class BadCLIOpts(Protocol):
     limit: int | None
     verbose: bool
+    no_color: bool
 
 
 class CheckerCommandError(Exception):
@@ -62,6 +63,7 @@ class BadFiles(BeetsPlugin):
         self.config.add(
             {
                 "check_on_import": False,
+                "color": True,
                 "import_action_on_warning": "ask",
                 "import_action_on_error": "ask",
             }
@@ -71,6 +73,12 @@ class BadFiles(BeetsPlugin):
         self.register_listener(
             "import_task_before_choice", self.on_import_task_before_choice
         )
+
+    def colorize(self, color_name: ColorName, text: str) -> str:
+        """Colorize text unless colors are disabled for this plugin."""
+        if not self.config["color"].get(bool):
+            return text
+        return colorize(color_name, text)
 
     def run_command(self, cmd: Sequence[str]) -> tuple[int, int, list[str]]:
         self._log.debug(
@@ -134,7 +142,9 @@ class BadFiles(BeetsPlugin):
         dpath = displayable_path(item.path)
         self._log.debug("checking path: {}", dpath)
         if not os.path.exists(item.path):
-            ui.print_(f"{colorize('text_error', dpath)}: file does not exist")
+            ui.print_(
+                f"{self.colorize('text_error', dpath)}: file does not exist"
+            )
 
         # Run the checker against the file if one is found
         ext = os.path.splitext(item.path)[1][1:].decode("utf8", "ignore")
@@ -159,20 +169,21 @@ class BadFiles(BeetsPlugin):
 
         if status > 0:
             error_lines.append(
-                f"{colorize('text_error', dpath)}: checker exited with status {status}"
+                f"{self.colorize('text_error', dpath)}:"
+                f" checker exited with status {status}"
             )
             for line in output:
                 error_lines.append(f"  {line}")
 
         elif errors > 0:
             error_lines.append(
-                f"{colorize('text_warning', dpath)}: checker found"
+                f"{self.colorize('text_warning', dpath)}: checker found"
                 f" {errors} errors or warnings"
             )
             for line in output:
                 error_lines.append(f"  {line}")
         elif self.verbose:
-            error_lines.append(f"{colorize('text_success', dpath)}: ok")
+            error_lines.append(f"{self.colorize('text_success', dpath)}: ok")
 
         return error_lines
 
@@ -201,7 +212,7 @@ class BadFiles(BeetsPlugin):
             "continue": "Continuing",
         }
         ui.print_(
-            f"{ui.colorize('text_warning', action_name_by_action[action])}"
+            f"{self.colorize('text_warning', action_name_by_action[action])}"
             f" due to import_action_on_{failure_type} configuration"
         )
         if action == "abort":
@@ -223,7 +234,8 @@ class BadFiles(BeetsPlugin):
             error_action = self.config["import_action_on_error"].get(actions)
 
             ui.print_(
-                f"{colorize('text_warning', 'BAD')} one or more files failed checks:"
+                f"{self.colorize('text_warning', 'BAD')}"
+                " one or more files failed checks:"
             )
 
             found_warning = False
@@ -272,6 +284,8 @@ class BadFiles(BeetsPlugin):
         # Get items from arguments
         items = lib.items(args, limit=opts.limit)
         self.verbose = opts.verbose
+        if opts.no_color:
+            self.config["color"] = False
 
         def check_and_print(item: Item) -> None:
             for error_line in self.check_item(item):
@@ -290,6 +304,13 @@ class BadFiles(BeetsPlugin):
             default=False,
             dest="verbose",
             help="view results for both the bad and uncorrupted files",
+        )
+        bad_command.parser.add_option(
+            "--no-color",
+            action="store_true",
+            default=False,
+            dest="no_color",
+            help="disable colored output",
         )
         bad_command.parser.add_limit_option()
         bad_command.func = self.command
